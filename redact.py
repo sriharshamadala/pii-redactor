@@ -7,11 +7,15 @@ from pathlib import Path
 import fitz  # PyMuPDF
 from pdfminer.high_level import extract_pages
 from pdfminer.layout import LTChar, LTTextContainer, LTTextLine
-from presidio_analyzer import AnalyzerEngine
+from presidio_analyzer import AnalyzerEngine, PatternRecognizer, Pattern
 
 
 def extract_text_with_positions(pdf_path):
-    """Extract text and character-level bounding boxes from each page using pdfminer."""
+    """Extract text and character-level bounding boxes from each page using pdfminer.
+
+    Builds a mapping from text offset to LTChar, accounting for characters
+    like newlines that appear in get_text() but have no corresponding LTChar.
+    """
     pages_data = []
     for page_num, page_layout in enumerate(extract_pages(pdf_path)):
         for text_container in page_layout:
@@ -22,15 +26,26 @@ def extract_text_with_positions(pdf_path):
             if text.isspace():
                 continue
 
-            characters = []
+            # Collect all LTChar objects in order
+            lt_chars = []
             for text_line in filter(lambda t: isinstance(t, LTTextLine), text_container):
                 for character in filter(lambda t: isinstance(t, LTChar), text_line):
-                    characters.append(character)
+                    lt_chars.append(character)
+
+            # Map each text offset to its LTChar (if one exists).
+            # get_text() includes newlines and other non-rendered chars that
+            # have no LTChar, so we align by matching character values.
+            char_map = {}
+            char_idx = 0
+            for text_idx, ch in enumerate(text):
+                if char_idx < len(lt_chars) and lt_chars[char_idx].get_text() == ch:
+                    char_map[text_idx] = lt_chars[char_idx]
+                    char_idx += 1
 
             pages_data.append({
                 "page_num": page_num,
                 "text": text,
-                "characters": characters,
+                "char_map": char_map,
             })
     return pages_data
 
@@ -50,11 +65,11 @@ def combine_bboxes(bbox_a, bbox_b):
     )
 
 
-def map_pii_to_bounding_boxes(characters, analyzer_results):
-    """Map PII results to bounding boxes using character positions."""
+def map_pii_to_bounding_boxes(char_map, analyzer_results):
+    """Map PII results to bounding boxes using the text-offset-to-LTChar mapping."""
     bounding_boxes = []
     for result in analyzer_results:
-        chars = characters[result.start : result.end]
+        chars = [char_map[i] for i in range(result.start, result.end) if i in char_map]
         if not chars:
             continue
         bbox = chars[0].bbox
@@ -111,6 +126,20 @@ def main():
     print(f"Analyzing {input_path} for PII...")
     analyzer = AnalyzerEngine()
 
+    # Presidio doesn't detect full US addresses out of the box.
+    # Add a custom recognizer for common US address patterns.
+    address_recognizer = PatternRecognizer(
+        supported_entity="ADDRESS",
+        patterns=[
+            Pattern(
+                "US_ADDRESS",
+                r"\d{1,5}\s+[\w\s\.]+,\s*[\w\s]+,\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?",
+                0.7,
+            ),
+        ],
+    )
+    analyzer.registry.add_recognizer(address_recognizer)
+
     pages_data = extract_text_with_positions(str(input_path))
     bboxes_by_page = {}
 
@@ -118,7 +147,7 @@ def main():
         results = analyze_pii(analyzer, block["text"])
         if not results:
             continue
-        bboxes = map_pii_to_bounding_boxes(block["characters"], results)
+        bboxes = map_pii_to_bounding_boxes(block["char_map"], results)
         if bboxes:
             bboxes_by_page.setdefault(block["page_num"], []).extend(bboxes)
 
