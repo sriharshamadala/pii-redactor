@@ -76,8 +76,26 @@ def extract_text_with_positions(pdf_path):
 
 
 def analyze_pii(analyzer, text, entities=None):
-    """Run Presidio analyzer on text, return recognized PII entities."""
-    return analyzer.analyze(text=text, language="en", entities=entities or None)
+    """Run Presidio analyzer on text, return recognized PII entities.
+
+    Also analyzes a title-cased version of the text so that all-caps names
+    (common in financial documents) are recognized by spaCy's NER model.
+    Offsets are preserved since title-casing doesn't change string length.
+    """
+    results = analyzer.analyze(text=text, language="en", entities=entities or None)
+
+    title_text = text.title()
+    if title_text != text:
+        title_results = analyzer.analyze(text=title_text, language="en", entities=entities or None)
+        # Merge, preferring higher scores for overlapping spans
+        existing = {(r.start, r.end): r for r in results}
+        for r in title_results:
+            key = (r.start, r.end)
+            if key not in existing or r.score > existing[key].score:
+                existing[key] = r
+        results = list(existing.values())
+
+    return results
 
 
 def combine_bboxes(bbox_a, bbox_b):
@@ -177,10 +195,17 @@ def main():
     address_recognizer = PatternRecognizer(
         supported_entity="ADDRESS",
         patterns=[
+            # Full address with commas: 123 Main St, Springfield, IL 62704
             Pattern(
-                "US_ADDRESS",
+                "US_ADDRESS_FULL",
                 r"\d{1,5}\s+[\w\s\.]+,\s*[\w\s]+,\s*[A-Z]{2}\s+\d{5}(?:-\d{4})?",
                 0.7,
+            ),
+            # Street line only: 2806 194TH PL SE  (house number + street + suffix/directional)
+            Pattern(
+                "US_STREET",
+                r"\b\d{1,5}\s+(?:[A-Z0-9]+\s+){1,5}(?:ST|AVE|DR|RD|BLVD|LN|CT|PL|WAY|PKWY|HWY|SE|NE|NW|SW|APT|STE)\b",
+                0.6,
             ),
         ],
     )
