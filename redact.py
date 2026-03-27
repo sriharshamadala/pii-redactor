@@ -9,6 +9,31 @@ from pdfminer.high_level import extract_pages
 from pdfminer.layout import LTChar, LTTextContainer, LTTextLine
 from presidio_analyzer import AnalyzerEngine, PatternRecognizer, Pattern
 
+# All entity types this script can detect and redact.
+ENTITIES = [
+    ("PERSON",              "Person names"),
+    ("EMAIL_ADDRESS",       "Email addresses"),
+    ("PHONE_NUMBER",        "Phone numbers"),
+    ("US_SSN",              "US Social Security Numbers"),
+    ("CREDIT_CARD",         "Credit card numbers"),
+    ("ADDRESS",             "US street addresses (custom recognizer)"),
+    ("DATE_TIME",           "Dates and times"),
+    ("URL",                 "URLs"),
+    ("IP_ADDRESS",          "IP addresses"),
+    ("LOCATION",            "Locations (cities, countries, landmarks)"),
+    ("ORGANIZATION",        "Organization names"),
+    ("US_BANK_NUMBER",      "US bank account numbers"),
+    ("US_DRIVER_LICENSE",   "US driver's license numbers"),
+    ("US_PASSPORT",         "US passport numbers"),
+    ("US_ITIN",             "US Individual Taxpayer Identification Numbers"),
+    ("IBAN_CODE",           "IBAN bank codes"),
+    ("CRYPTO",              "Cryptocurrency wallet addresses"),
+    ("MEDICAL_LICENSE",     "Medical license numbers"),
+    ("NRP",                 "Nationality, religion, or political group"),
+]
+
+ENTITY_NAMES = {name for name, _ in ENTITIES}
+
 
 def extract_text_with_positions(pdf_path):
     """Extract text and character-level bounding boxes from each page using pdfminer.
@@ -50,9 +75,9 @@ def extract_text_with_positions(pdf_path):
     return pages_data
 
 
-def analyze_pii(analyzer, text):
+def analyze_pii(analyzer, text, entities=None):
     """Run Presidio analyzer on text, return recognized PII entities."""
-    return analyzer.analyze(text=text, language="en")
+    return analyzer.analyze(text=text, language="en", entities=entities or None)
 
 
 def combine_bboxes(bbox_a, bbox_b):
@@ -106,12 +131,33 @@ def redact_pdf(input_path, output_path, bboxes_by_page):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Redact PII from a PDF file.")
+    entity_list = "\n".join(f"  {name:<22}{desc}" for name, desc in ENTITIES)
+    parser = argparse.ArgumentParser(
+        description="Redact PII from a PDF file.",
+        epilog=f"Detected entity types:\n{entity_list}",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("input", help="Path to the input PDF file")
     parser.add_argument(
         "-o", "--output", help="Path for the redacted output PDF (default: <input>_redacted.pdf)"
     )
+    parser.add_argument(
+        "--exclude",
+        metavar="TYPES",
+        help="Comma-separated entity types to skip (e.g. DATE_TIME,LOCATION)",
+    )
     args = parser.parse_args()
+
+    excluded = set()
+    if args.exclude:
+        for e in args.exclude.split(","):
+            name = e.strip().upper()
+            if name not in ENTITY_NAMES:
+                print(f"Warning: unknown entity type '{name}'", file=sys.stderr)
+            else:
+                excluded.add(name)
+
+    active_entities = [name for name, _ in ENTITIES if name not in excluded] if excluded else None
 
     input_path = Path(args.input)
     if not input_path.exists():
@@ -144,7 +190,7 @@ def main():
     bboxes_by_page = {}
 
     for block in pages_data:
-        results = analyze_pii(analyzer, block["text"])
+        results = analyze_pii(analyzer, block["text"], active_entities)
         if not results:
             continue
         bboxes = map_pii_to_bounding_boxes(block["char_map"], results)
